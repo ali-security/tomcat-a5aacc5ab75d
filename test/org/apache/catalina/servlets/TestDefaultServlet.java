@@ -21,6 +21,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStreamWriter;
 import java.io.Writer;
+import java.lang.reflect.Method;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.HashMap;
@@ -591,6 +592,130 @@ public class TestDefaultServlet extends TomcatBaseTest {
         Assert.assertEquals(length, resHeaders.get("Content-Length").get(0));
 
         tomcat.stop();
+    }
+
+    /*
+     * The global XSLT file must be located under the provided conf directory.
+     * A sibling directory whose name starts with the name of the conf
+     * directory (e.g. conf-evil) must not pass the sub-directory check.
+     */
+    @Test
+    public void testGlobalXsltFileSiblingDirectory() throws Exception {
+        File base = new File(getTemporaryDirectory(), "globalXslt");
+        addDeleteOnTearDown(base);
+        File conf = new File(base, "conf");
+        File sibling = new File(base, "conf-evil");
+        Assert.assertTrue(conf.mkdirs());
+        Assert.assertTrue(sibling.mkdirs());
+
+        File inside = new File(conf, "listing.xsl");
+        File outside = new File(sibling, "listing.xsl");
+        for (File f : new File[] { inside, outside }) {
+            try (Writer w = new OutputStreamWriter(
+                    new FileOutputStream(f), "UTF-8")) {
+                w.write("<?xml version=\"1.0\"?>");
+            }
+        }
+
+        // Sanity check: a String based prefix comparison of the canonical
+        // paths is fooled by the sibling directory
+        Assert.assertTrue(outside.getCanonicalPath().startsWith(
+                conf.getCanonicalPath()));
+
+        Method validate = DefaultServlet.class.getDeclaredMethod(
+                "validateGlobalXsltFile", File.class);
+        validate.setAccessible(true);
+        DefaultServlet servlet = new DefaultServlet();
+
+        // File within the conf directory is accepted
+        servlet.globalXsltFile = "listing.xsl";
+        Assert.assertNotNull(validate.invoke(servlet, conf));
+
+        // Relative path traversing into the sibling directory is rejected
+        servlet.globalXsltFile = ".." + File.separator + "conf-evil" +
+                File.separator + "listing.xsl";
+        Assert.assertNull(validate.invoke(servlet, conf));
+
+        // Absolute path into the sibling directory is rejected
+        servlet.globalXsltFile = outside.getAbsolutePath();
+        Assert.assertNull(validate.invoke(servlet, conf));
+    }
+
+    /*
+     * The globalXsltFile init parameter is only permitted to reference a file
+     * located within CATALINA_BASE/conf (or CATALINA_HOME/conf). The check used
+     * to be a String prefix comparison of the two canonical paths so, since the
+     * canonical path of the conf directory has no trailing separator, a sibling
+     * directory of conf whose name simply started with "conf" was incorrectly
+     * accepted. See CVE-2021-25329.
+     */
+    @Test
+    public void testGlobalXsltFileInSiblingOfConf() throws Exception {
+        final String marker = "XSLT-FROM-OUTSIDE-CONF";
+
+        File confDir = new File(getTemporaryDirectory(), "conf");
+        addDeleteOnTearDown(confDir);
+        if (!confDir.mkdirs() && !confDir.isDirectory()) {
+            Assert.fail("Unable to create directory [" + confDir + "]");
+        }
+
+        // Sibling of conf. Its name starts with the name of the conf directory.
+        File siblingDir = new File(getTemporaryDirectory(), "confevil");
+        addDeleteOnTearDown(siblingDir);
+        if (!siblingDir.mkdirs() && !siblingDir.isDirectory()) {
+            Assert.fail("Unable to create directory [" + siblingDir + "]");
+        }
+
+        File xsltFile = new File(siblingDir, "evil.xsl");
+        try (FileOutputStream fos = new FileOutputStream(xsltFile);
+                Writer w = new OutputStreamWriter(fos, "UTF-8")) {
+            w.write("<?xml version='1.0' encoding='UTF-8'?>\n"
+                    + "<xsl:stylesheet"
+                    + " xmlns:xsl='http://www.w3.org/1999/XSL/Transform'"
+                    + " version='1.0'>\n"
+                    + "<xsl:output method='text'/>\n"
+                    + "<xsl:template match='/'>" + marker + "</xsl:template>\n"
+                    + "</xsl:stylesheet>\n");
+        }
+
+        File appDir = new File(getTemporaryDirectory(), "MyXsltApp");
+        File listedDir = new File(appDir, "listed");
+        addDeleteOnTearDown(appDir);
+        if (!listedDir.mkdirs() && !listedDir.isDirectory()) {
+            Assert.fail("Unable to create directory [" + listedDir + "]");
+        }
+        File listedFile = new File(listedDir, "entry.txt");
+        if (!listedFile.createNewFile() && !listedFile.isFile()) {
+            Assert.fail("Unable to create file [" + listedFile + "]");
+        }
+
+        Tomcat tomcat = getTomcatInstance();
+        Context ctxt = tomcat.addContext("", appDir.getAbsolutePath());
+        Wrapper defaultServlet = Tomcat.addServlet(ctxt, "default",
+                "org.apache.catalina.servlets.DefaultServlet");
+        defaultServlet.addInitParameter("listings", "true");
+        // Escapes from conf into the sibling directory
+        defaultServlet.addInitParameter("globalXsltFile",
+                ".." + File.separator + "confevil" + File.separator + "evil.xsl");
+        ctxt.addServletMappingDecoded("/", "default");
+
+        tomcat.start();
+
+        // Confirm the exploited path really does defeat a String prefix check,
+        // i.e. that this test exercises the CVE-2021-25329 vector
+        File candidate = new File(confDir,
+                ".." + File.separator + "confevil" + File.separator + "evil.xsl");
+        Assert.assertTrue(candidate.getCanonicalPath().startsWith(confDir.getCanonicalPath()));
+
+        ByteChunk res = new ByteChunk();
+        int rc = getUrl("http://localhost:" + getPort() + "/listed/", res, null);
+        Assert.assertEquals(HttpServletResponse.SC_OK, rc);
+
+        String body = res.toString();
+        Assert.assertFalse("An XSLT file located outside of conf was used to render the"
+                + " directory listing", body.contains(marker));
+        // The standard HTML listing must have been used instead
+        Assert.assertTrue(body.contains("entry.txt"));
     }
 
     public static int getUrl(String path, ByteChunk out,
